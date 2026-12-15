@@ -1,0 +1,3 @@
+CREATE TABLE IF NOT EXISTS probe_subscription (
+ owner TEXT PRIMARY KEY, id TEXT NOT NULL, encrypted TEXT NOT NULL, expires INTEGER NOT NULL, state TEXT NOT NULL
+);

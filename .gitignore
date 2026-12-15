@@ -1,0 +1,8 @@
+dist/
+*.tar.gz
+.openai/hosting.json
+.env
+.env.*
+*.log
+*.sqlite*
+*.pem
