@@ -21,5 +21,12 @@ assert.equal(
   "function",
   `${pathToFileURL(workerPath)} must export default.fetch`,
 );
+const response=await workerModule.default.fetch(new Request('https://artifact.invalid/mcp',{
+  method:'POST',headers:{'oai-authenticated-user-id':'fixture'},
+  body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'feishu_handling_instructions'}}),
+}));
+const result=(await response.json()).result;
+assert.equal(result.isError,false);
+assert.match(result.content[0].text,/单聊不需要 @/);
 
 console.log("Artifact is valid ESM and exports default.fetch");

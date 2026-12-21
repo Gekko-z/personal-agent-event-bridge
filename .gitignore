@@ -6,3 +6,12 @@ dist/
 *.log
 *.sqlite*
 *.pem
+
+*.delivery
+*.jsonl*
+*.clixml
+incoming*/
+bridge-status/
+*routes*.json
+*bot-config*/
+*.local.*

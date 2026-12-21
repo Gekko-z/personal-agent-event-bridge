@@ -1,4 +1,5 @@
 const NAME='probe.received', CHANNEL='synthetic', CODE='MCP-PROBE-4827';
+const FEISHU='feishu.message.received', chatId=/^oc_[a-zA-Z0-9]+$/, messageId=/^om_[a-zA-Z0-9]+$/, senderId=/^ou_[a-zA-Z0-9]+$/;
 const enc=new TextEncoder(), dec=new TextDecoder();
 const bytes=b=>Uint8Array.from(atob(b), c=>c.charCodeAt(0));
 const b64=b=>btoa(String.fromCharCode(...new Uint8Array(b)));
@@ -65,14 +66,57 @@ async function receiveSynthetic(req,env){
  if(rows.length===1)try{outcome=await deliver(env,rows[0].owner,rows[0],data.text);}catch{outcome={status:'delivery_error'};}
  return json({received:true,text:data.text,delivery:outcome.status});
 }
+function route(env,id){
+ if(typeof id!=='string'||!chatId.test(id))return null;
+ try{const r=JSON.parse(env.FEISHU_BRIDGE_ROUTES||'{}')[id];return r==='direct'||r==='group'||r==='group_all'?r:null;}catch{return null;}
+}
+export function feishuPayload(env,v){
+ if(!v||typeof v!=='object'||!messageId.test(v.messageId??'')||!senderId.test(v.senderId??'')||
+    typeof v.messageType!=='string'||typeof v.body!=='string'||enc.encode(v.body).length>48000||
+    !['direct','group'].includes(v.conversationKind)||
+    (route(env,v.conversationId)!==v.conversationKind&&!(v.conversationKind==='group'&&route(env,v.conversationId)==='group_all'))||
+    (route(env,v.conversationId)==='group'&&v.mentionedBot!==true)||
+    (v.parentMessageId!=null&&!messageId.test(v.parentMessageId)))return null;
+ return {source:'feishu',conversationId:v.conversationId,conversationKind:v.conversationKind,
+  messageId:v.messageId,senderId:v.senderId,messageType:v.messageType,body:v.body,parentMessageId:v.parentMessageId??null};
+}
+async function sameKey(a,b){
+ if(typeof a!=='string'||typeof b!=='string'||!a||!b)return false;
+ const [x,y]=await Promise.all([a,b].map(s=>crypto.subtle.digest('SHA-256',enc.encode(s)).then(v=>new Uint8Array(v))));
+ return x.reduce((d,n,i)=>d|(n^y[i]),0)===0;
+}
+async function receiveFeishu(req,env){
+ if(req.method!=='POST')return json({},405);
+ if(!env.FEISHU_BRIDGE_KEY)return json({status:'disabled'},503);
+ if(!await sameKey(req.headers.get('x-feishu-bridge-key'),env.FEISHU_BRIDGE_KEY))return json({},401);
+ const raw=await req.text();if(enc.encode(raw).length>65000)return json({},413);
+ let v;try{v=JSON.parse(raw);}catch{return json({},400);}
+ const data=feishuPayload(env,v);if(!data)return json({status:'invalid_or_unconfigured_route'},400);
+ const rows=(await env.DB.prepare('SELECT id,encrypted FROM feishu_subscription WHERE conversation_id=? AND expires>? LIMIT 2').bind(data.conversationId,Date.now()).all()).results;
+ if(rows.length!==1)return json({status:rows.length?'ambiguous_subscription':'no_subscription'},409);
+ const sub=await unseal(env,rows[0].encrypted);
+ await env.DB.prepare('DELETE FROM feishu_delivery WHERE received<?').bind(Date.now()-7*24*60*60*1000).run();
+ const lock=await env.DB.prepare('INSERT OR IGNORE INTO feishu_delivery(sub_id,message_id,received) VALUES(?,?,?)').bind(sub.id,data.messageId,Date.now()).run();
+ if(!lock.meta.changes)return json({status:'already_attempted'});
+ const eventId='feishu_'+data.messageId;
+ try{
+  const response=await fetch(target(sub.url),await signed(sub,eventId,{eventId,name:FEISHU,timestamp:new Date().toISOString(),data,cursor:null}));
+  return json({status:response.ok?'callback_accepted':'callback_rejected'},response.ok?200:502);
+ }catch{return json({status:'delivery_uncertain'},502);}
+}
 const event={name:NAME,description:'One synthetic text event to test wake-up only. No Feishu or email traffic.',delivery:['webhook'],inputSchema:{type:'object',properties:{channel:{type:'string',enum:[CHANNEL]}},required:['channel'],additionalProperties:false},payloadSchema:{type:'object',properties:{code:{type:'string'},text:{type:'string'}},required:['code','text'],additionalProperties:false}};
+const feishuEvent={name:FEISHU,description:'A new message in an explicitly configured Feishu direct chat, or an authorized group (all new messages for group_all, mentions for group). No history or email.',delivery:['webhook'],
+ inputSchema:{type:'object',properties:{conversationId:{type:'string',pattern:'^oc_[a-zA-Z0-9]+$'}},required:['conversationId'],additionalProperties:false},
+ payloadSchema:{type:'object',properties:{source:{type:'string',const:'feishu'},conversationId:{type:'string'},conversationKind:{type:'string',enum:['direct','group']},messageId:{type:'string'},senderId:{type:'string'},messageType:{type:'string'},body:{type:'string'},parentMessageId:{type:['string','null']}},required:['source','conversationId','conversationKind','messageId','senderId','messageType','body','parentMessageId'],additionalProperties:false}};
 const tool={name:'emit_synthetic_probe',description:'Send one synthetic wake-up event to your verified probe subscription; no Feishu, email, or third-party content.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false}};
+const rulesTool={name:'feishu_handling_instructions',description:'Read the saved handling and reply instructions for the Feishu bridge; does not read any chats.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false}};
 const resultText=(text,isError=false)=>({content:[{type:'text',text}],isError});
 export default {async fetch(req,env){
  const path=new URL(req.url).pathname;
- if(path==='/') return new Response('MCP 唤醒测试：仅模拟消息，无飞书连接。',{headers:{'content-type':'text/plain;charset=utf-8'}});
+ if(path==='/') return new Response('私人消息桥接。飞书只接已配置的会话，邮件未启用。',{headers:{'content-type':'text/plain;charset=utf-8'}});
  if(path==='/probe/egress')return diagnoseEgress(req);
  if(path==='/feishu/events')return receiveSynthetic(req,env);
+ if(path==='/bridge/feishu')return receiveFeishu(req,env);
  if(path!=='/mcp'||req.method!=='POST') return json({},404);
  let q;try{q=await req.json();}catch{return json({},400);}
  const reply=result=>json({jsonrpc:'2.0',id:q.id??null,result});
@@ -83,17 +127,22 @@ export default {async fetch(req,env){
  const p=q.params??{}, owner=req.headers.get('oai-authenticated-user-id');
  const caps={tools:{},events:{}};
  if(q.method==='server/discover')return reply({resultType:'complete',supportedVersions:['2026-07-28'],capabilities:caps});
- if(q.method==='initialize')return reply({protocolVersion:p.protocolVersion||'2025-03-26',capabilities:caps,serverInfo:{name:'dot-wake-probe',version:'0.1.0'}});
+ const instructions=typeof FEISHU_INSTRUCTIONS==='string'?FEISHU_INSTRUCTIONS:null;
+ if(q.method==='initialize')return reply({protocolVersion:p.protocolVersion||'2025-03-26',capabilities:caps,serverInfo:{name:'dot-wake-probe',version:'0.2.0'},...(instructions?{instructions}:{})});
  if(q.method==='notifications/initialized')return new Response(null,{status:202});
- if(q.method==='tools/list')return reply({tools:[tool]});
- if(q.method==='events/list')return reply({events:[event]});
+ if(q.method==='tools/list')return reply({tools:[tool,rulesTool]});
+ if(q.method==='events/list')return reply({events:[event,feishuEvent]});
  if(!owner)return error(-32001,'Owner identity unavailable');
+ if(q.method==='tools/call'&&p.name===rulesTool.name)return reply(resultText(instructions??'Build the worker to embed the saved handling instructions.',!instructions));
  try {
   if(q.method==='events/subscribe'||q.method==='events/unsubscribe'){
-   if(p.name!==NAME||p.arguments?.channel!==CHANNEL||p.delivery?.mode!=='webhook')return error(-32602,'Expected probe.received with channel synthetic');
+   const live=p.name===FEISHU, conversationId=p.arguments?.conversationId;
+   if(p.delivery?.mode!=='webhook'||(live?!route(env,conversationId):p.name!==NAME||p.arguments?.channel!==CHANNEL))return error(-32602,'Event or subscription route not configured');
    let url;try{url=target(p.delivery.url);}catch{return error(-32015,'Callback destination not allowed','invalid_destination');}
-   const id='probe_'+Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',enc.encode(owner+'|'+url+'|'+NAME)))).slice(0,16).map(n=>n.toString(16).padStart(2,'0')).join('');
-   if(q.method==='events/unsubscribe'){await env.DB.prepare('DELETE FROM probe_subscription WHERE owner=? AND id=?').bind(owner,id).run();return reply({});}
+   const id='probe_'+Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',enc.encode(owner+'|'+url+'|'+(live?FEISHU+'|'+conversationId:NAME))))).slice(0,16).map(n=>n.toString(16).padStart(2,'0')).join('');
+   if(q.method==='events/unsubscribe'){
+    await env.DB.prepare(live?'DELETE FROM feishu_subscription WHERE owner=? AND id=?':'DELETE FROM probe_subscription WHERE owner=? AND id=?').bind(owner,id).run();return reply({});
+   }
    let len=0;try{if(p.delivery.secret.startsWith('whsec_'))len=bytes(p.delivery.secret.slice(6)).length;}catch{}
    if(len<24||len>64)return error(-32602,'Invalid callback signing key');
    const sub={id,url,secret:p.delivery.secret}, challenge=crypto.randomUUID();
@@ -108,9 +157,10 @@ export default {async fetch(req,env){
    if(!check.ok){console.info('probe challenge HTTP status:',check.status);return error(-32015,'Callback challenge failed',check.status===403?'forbidden':check.status>=300&&check.status<400?'redirect_rejected':'challenge_failed');}
    if((await check.json().catch(()=>null))?.challenge!==challenge)return error(-32015,'Callback did not echo challenge','challenge_failed');
    console.info('probe challenge verified');
-   const expires=Date.now()+15*60*1000;
-   await env.DB.prepare('INSERT INTO probe_subscription(owner,id,encrypted,expires,state) VALUES(?,?,?,?,?) ON CONFLICT(owner) DO UPDATE SET id=excluded.id,encrypted=excluded.encrypted,expires=excluded.expires,state=CASE WHEN probe_subscription.id=excluded.id THEN probe_subscription.state ELSE excluded.state END').bind(owner,id,await seal(env,sub),expires,'ready').run();
-   return reply({id,refreshBefore:new Date(expires).toISOString(),cursor:null,truncated:false});
+   const expires=Date.now()+(live?24*60:15)*60*1000;
+   if(live)await env.DB.prepare('INSERT INTO feishu_subscription(owner,conversation_id,id,encrypted,expires) VALUES(?,?,?,?,?) ON CONFLICT(owner,conversation_id) DO UPDATE SET id=excluded.id,encrypted=excluded.encrypted,expires=excluded.expires').bind(owner,conversationId,id,await seal(env,sub),expires).run();
+   else await env.DB.prepare('INSERT INTO probe_subscription(owner,id,encrypted,expires,state) VALUES(?,?,?,?,?) ON CONFLICT(owner) DO UPDATE SET id=excluded.id,encrypted=excluded.encrypted,expires=excluded.expires,state=CASE WHEN probe_subscription.id=excluded.id THEN probe_subscription.state ELSE excluded.state END').bind(owner,id,await seal(env,sub),expires,'ready').run();
+   return reply({id,refreshBefore:new Date(live?expires-3600000:expires).toISOString(),cursor:null,truncated:false});
   }
   if(q.method==='tools/call'&&p.name===tool.name){
    const row=await env.DB.prepare('SELECT id,encrypted,expires,state FROM probe_subscription WHERE owner=?').bind(owner).first();
