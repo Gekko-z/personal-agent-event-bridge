@@ -14,7 +14,10 @@ function start(keys){
  let busy=false;diag('ready');console.log('FORWARDER READY'); void scan();
  async function scan(){
  if(busy)return;busy=true;
- try{for(const file of fs.readdirSync(root).filter(x=>/^om_[a-zA-Z0-9]+\.json$/.test(x))){
+ try{
+ const pending=fs.readdirSync(root).filter(x=>/^om_[a-zA-Z0-9]+\.json$/.test(x)&&!fs.existsSync(join(root,x+'.delivery')))
+  .map(file=>({file,time:fs.statSync(join(root,file)).mtimeMs})).sort((a,b)=>a.time-b.time);
+ for(const {file} of pending){
   const p=join(root,file),mark=p+'.delivery';if(fs.existsSync(mark))continue;
   const e=JSON.parse(fs.readFileSync(p,'utf8'));const id=e.message_id;
   if(file!==id+'.json'||!/^ou_[a-zA-Z0-9]+$/.test(e.sender_id??''))continue;
@@ -27,9 +30,9 @@ function start(keys){
   if(!original||typeof original.body?.content!=='string'){
     fs.writeFileSync(mark,JSON.stringify({status:'original_unavailable'}));diag('forward','original_unavailable');continue;
   }
-  const data={conversationId:e.chat_id,conversationKind:route,messageId:id,senderId:e.sender_id,messageType:original.msg_type,body:original.body.content,parentMessageId:original.parent_id??e.reply_to??null,mentionedBot:mention};
+  const data={conversationId:e.chat_id,conversationKind:route,messageId:id,senderId:e.sender_id,messageType:original.msg_type,body:original.body.content,parentMessageId:original.parent_id??e.reply_to??null,mentionedBot:mention,mentionedBotId:selected.mentions[0]?.id??null};
   let status;try{const r=await fetch(new URL('/bridge/feishu',site),{method:'POST',redirect:'manual',signal:AbortSignal.timeout(10000),headers:{'content-type':'application/json','OAI-Sites-Authorization':'Bearer '+keys.site,'X-Feishu-Bridge-Key':keys.bridge},body:JSON.stringify(data)});const code=(await r.json().catch(()=>null))?.status;
-  status=['callback_accepted','already_attempted','no_subscription','disabled','delivery_uncertain','callback_rejected','ambiguous_subscription','invalid_or_unconfigured_route'].includes(code)?code:'http_'+r.status;}
+  status=['context_stored','callback_accepted','already_attempted','no_subscription','disabled','delivery_uncertain','callback_rejected','ambiguous_subscription','invalid_or_unconfigured_route'].includes(code)?code:'http_'+r.status;}
   catch{status='network_uncertain';}
   if(status!=='no_subscription'&&status!=='disabled')fs.writeFileSync(mark,JSON.stringify({status,at:new Date().toISOString()}));
   diag('forward',status);

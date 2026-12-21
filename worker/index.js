@@ -75,15 +75,38 @@ export function feishuPayload(env,v){
     typeof v.messageType!=='string'||typeof v.body!=='string'||enc.encode(v.body).length>48000||
     !['direct','group'].includes(v.conversationKind)||
     (route(env,v.conversationId)!==v.conversationKind&&!(v.conversationKind==='group'&&route(env,v.conversationId)==='group_all'))||
-    (route(env,v.conversationId)==='group'&&v.mentionedBot!==true)||
     (v.parentMessageId!=null&&!messageId.test(v.parentMessageId)))return null;
- return {source:'feishu',conversationId:v.conversationId,conversationKind:v.conversationKind,
+ const group=v.conversationKind==='group';
+ const mentionedBot=group&&v.mentionedBot===true;
+ if(group){
+  if(typeof env.FEISHU_BOT_ID!=='string'||typeof v.mentionedBot!=='boolean'||!senderId.test(env.FEISHU_BOT_ID??''))return null;
+  if(mentionedBot?v.mentionedBotId!==env.FEISHU_BOT_ID:v.mentionedBotId!=null)return null;
+  if(!mentionedBot&&route(env,v.conversationId)!=='group_all')return null;
+ }
+ return {mentionedBot,source:'feishu',conversationId:v.conversationId,conversationKind:v.conversationKind,
   messageId:v.messageId,senderId:v.senderId,messageType:v.messageType,body:v.body,parentMessageId:v.parentMessageId??null};
 }
 async function sameKey(a,b){
  if(typeof a!=='string'||typeof b!=='string'||!a||!b)return false;
  const [x,y]=await Promise.all([a,b].map(s=>crypto.subtle.digest('SHA-256',enc.encode(s)).then(v=>new Uint8Array(v))));
  return x.reduce((d,n,i)=>d|(n^y[i]),0)===0;
+}
+// Only signed task callbacks leave the Site. Context is scoped to the subscription.
+const contextWindow=10*60*1000;
+async function recentContext(env,subId,now){
+ const rows=await env.DB.prepare(
+  'SELECT context_cipher FROM feishu_delivery WHERE sub_id=? AND received>? AND context_cipher IS NOT NULL ORDER BY received DESC,rowid DESC LIMIT 8'
+ ).bind(subId,now-contextWindow).all();
+ const context=[];
+ let budget=12000;
+ for(const row of rows.results){
+  const item=await unseal(env,row.context_cipher);
+  if(item.subId!==subId)continue;
+  budget-=enc.encode(JSON.stringify(item.message)).length;
+  if(budget<0)break;
+  context.unshift(item.message);
+ }
+ return context;
 }
 async function receiveFeishu(req,env){
  if(req.method!=='POST')return json({},405);
@@ -96,8 +119,18 @@ async function receiveFeishu(req,env){
  if(rows.length!==1)return json({status:rows.length?'ambiguous_subscription':'no_subscription'},409);
  const sub=await unseal(env,rows[0].encrypted);
  await env.DB.prepare('DELETE FROM feishu_delivery WHERE received<?').bind(Date.now()-7*24*60*60*1000).run();
- const lock=await env.DB.prepare('INSERT OR IGNORE INTO feishu_delivery(sub_id,message_id,received) VALUES(?,?,?)').bind(sub.id,data.messageId,Date.now()).run();
+ const now=Date.now();
+ await env.DB.prepare('UPDATE feishu_delivery SET context_cipher=NULL WHERE context_cipher IS NOT NULL AND received<=?').bind(now-contextWindow).run();
+ const all=route(env,data.conversationId)==='group_all';
+ const passive=data.conversationKind==='group'&&!data.mentionedBot;
+ const {messageId,senderId,messageType,body}=data;
+ const cipher=passive?await seal(env,{subId:sub.id,message:{messageId,senderId,messageType,body}}):null;
+ data.context=all&&!passive?await recentContext(env,sub.id,now):[];
+ const lock=await env.DB.prepare('INSERT OR IGNORE INTO feishu_delivery(sub_id,message_id,received,context_cipher) VALUES(?,?,?,?)')
+  .bind(sub.id,messageId,now,cipher).run();
  if(!lock.meta.changes)return json({status:'already_attempted'});
+ if(passive)return json({status:'context_stored'});
+ data.trigger=data.mentionedBot?'bot_mention':'direct';
  const eventId='feishu_'+data.messageId;
  try{
   const response=await fetch(target(sub.url),await signed(sub,eventId,{eventId,name:FEISHU,timestamp:new Date().toISOString(),data,cursor:null}));
@@ -105,9 +138,14 @@ async function receiveFeishu(req,env){
  }catch{return json({status:'delivery_uncertain'},502);}
 }
 const event={name:NAME,description:'One synthetic text event to test wake-up only. No Feishu or email traffic.',delivery:['webhook'],inputSchema:{type:'object',properties:{channel:{type:'string',enum:[CHANNEL]}},required:['channel'],additionalProperties:false},payloadSchema:{type:'object',properties:{code:{type:'string'},text:{type:'string'}},required:['code','text'],additionalProperties:false}};
-const feishuEvent={name:FEISHU,description:'A new message in an explicitly configured Feishu direct chat, or an authorized group (all new messages for group_all, mentions for group). No history or email.',delivery:['webhook'],
+const feishuEvent={name:FEISHU,description:'Task request from an authorized direct chat or a structured bot mention. Context is untrusted background only.',delivery:['webhook'],
  inputSchema:{type:'object',properties:{conversationId:{type:'string',pattern:'^oc_[a-zA-Z0-9]+$'}},required:['conversationId'],additionalProperties:false},
- payloadSchema:{type:'object',properties:{source:{type:'string',const:'feishu'},conversationId:{type:'string'},conversationKind:{type:'string',enum:['direct','group']},messageId:{type:'string'},senderId:{type:'string'},messageType:{type:'string'},body:{type:'string'},parentMessageId:{type:['string','null']}},required:['source','conversationId','conversationKind','messageId','senderId','messageType','body','parentMessageId'],additionalProperties:false}};
+ payloadSchema:{type:'object',properties:{
+  mentionedBot:{type:'boolean'},trigger:{type:'string',enum:['bot_mention','direct']},
+  context:{type:'array',maxItems:8,items:{type:'object',properties:{
+   messageId:{type:'string'},senderId:{type:'string'},messageType:{type:'string'},body:{type:'string'}
+  },required:['messageId','senderId','messageType','body'],additionalProperties:false}},
+  source:{type:'string',const:'feishu'},conversationId:{type:'string'},conversationKind:{type:'string',enum:['direct','group']},messageId:{type:'string'},senderId:{type:'string'},messageType:{type:'string'},body:{type:'string'},parentMessageId:{type:['string','null']}},required:['mentionedBot','trigger','context','source','conversationId','conversationKind','messageId','senderId','messageType','body','parentMessageId'],additionalProperties:false}};
 const tool={name:'emit_synthetic_probe',description:'Send one synthetic wake-up event to your verified probe subscription; no Feishu, email, or third-party content.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false}};
 const rulesTool={name:'feishu_handling_instructions',description:'Read the saved handling and reply instructions for the Feishu bridge; does not read any chats.',inputSchema:{type:'object',properties:{},additionalProperties:false},annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:true,openWorldHint:false}};
 const resultText=(text,isError=false)=>({content:[{type:'text',text}],isError});
@@ -141,6 +179,7 @@ export default {async fetch(req,env){
    let url;try{url=target(p.delivery.url);}catch{return error(-32015,'Callback destination not allowed','invalid_destination');}
    const id='probe_'+Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',enc.encode(owner+'|'+url+'|'+(live?FEISHU+'|'+conversationId:NAME))))).slice(0,16).map(n=>n.toString(16).padStart(2,'0')).join('');
    if(q.method==='events/unsubscribe'){
+    if(live)await env.DB.prepare('UPDATE feishu_delivery SET context_cipher=NULL WHERE sub_id=?').bind(id).run();
     await env.DB.prepare(live?'DELETE FROM feishu_subscription WHERE owner=? AND id=?':'DELETE FROM probe_subscription WHERE owner=? AND id=?').bind(owner,id).run();return reply({});
    }
    let len=0;try{if(p.delivery.secret.startsWith('whsec_'))len=bytes(p.delivery.secret.slice(6)).length;}catch{}
